@@ -58,6 +58,10 @@ class Config:
         "alias": ("-c", "--check"),
         "doc": "do not complete any quest just check status and enroll"
     })
+    supported: bool = field(default=False, metadata={
+        "alias": ("--supported",),
+        "doc": "shows supported quest type"
+    })
 
 
 async def change_heartbeat_id(session: aiohttp.ClientSession):
@@ -97,6 +101,16 @@ async def main(config: Config):
         save = config.save_data
         show_table = config.show_table
         check = config.check
+
+        if config.supported:
+            if (supported := set(map(lambda item: item[0], Registrar.all()))):
+                print("Supported QuestType:")
+                for sup in supported:
+                    print("   ", sup)
+            else:
+                print("No quests are supported")
+
+            return
 
         if show_table:
             quests = await get_quests(session)
@@ -296,7 +310,7 @@ async def main(config: Config):
                             if not user_status:
                                 log(
                                     make_text(
-                                        f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:"
+                                        f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:",
                                         f"[bold red]{get_quest_name(quest)}",
                                     )
                                 )
@@ -304,7 +318,7 @@ async def main(config: Config):
                             else:
                                 log(
                                     make_text(
-                                        f"[bold green]+[/] [{get_quest_type(quest).name}] Enrolled in:"
+                                        f"[bold green]+[/] [{get_quest_type(quest).name}] Enrolled in:",
                                         f"[bold green]{get_quest_name(quest)}[/]",
                                         list(get_quest_rewards(quest))
                                     )
