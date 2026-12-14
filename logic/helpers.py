@@ -5,6 +5,7 @@ from aiohttp import ClientResponse, ClientSession
 from pydotmap import DotMap
 
 from logic.objects import Filters, QuestType
+from logic.registry import Registrar
 from logic.utils import time_format
 
 
@@ -14,6 +15,16 @@ def get_quest_type(quest: DotMap) -> QuestType:
 
 def get_quest_rewards_expires(quest: DotMap, time: bool = False, sep: str = "@") -> str:
     return time_format(quest.config.rewards_config.rewards_expire_at, time, sep)
+
+
+def get_quest_approx_duration(quest: DotMap, quest_type: Optional[QuestType] = None) -> float:
+    quest_type = quest_type or get_quest_type(quest)
+
+    if not Registrar.available(quest_type):
+        return 0
+
+    _, done, total = get_quest_progress(quest)
+    return total - done
 
 
 def get_quest_name(quest: DotMap, quest_type: Optional[QuestType] = None) -> str:
