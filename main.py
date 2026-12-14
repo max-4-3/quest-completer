@@ -1,9 +1,10 @@
-from argparse import ArgumentParser
-import asyncio
-from datetime import datetime
-from pathlib import Path
 import re
+import asyncio
 from uuid import uuid4
+from pathlib import Path
+from datetime import datetime
+from argparse import ArgumentParser
+from typing import Awaitable, Callable
 from dataclasses import dataclass, field, fields
 
 import aiohttp
@@ -23,11 +24,11 @@ from logic import (
     get_quest_type,
     get_quests,
     get_quest_rewards_expires,
+    get_quest_approx_duration,
     time_parse,
 )
 from logic.quests import get_orbs_balance
 from ui import (
-    Progress,
     Console,
     TaskID,
     Text,
@@ -37,6 +38,7 @@ from ui import (
     ROUNDED,
 )
 from ui.helpers import make_text
+from ui.tweener import ProgressTweener
 
 logger = get_logger(__name__, LOG_PATH / "completer.log", LOG_FORMAT, DATE_FORMAT)
 
@@ -49,6 +51,10 @@ class Config:
     save_data: bool = field(default=False, metadata={
         "alias": ("-s", "--save-data"),
         "doc": "saves the data into a json file (user_info, quests (newer first)) and exit"
+    })
+    save_path: Path = field(default=Path("./saved"), metadata={
+        "alias": ("-o", "--output"),
+        "doc": "path to store the output json"
     })
     show_table: bool = field(default=False, metadata={
         "alias": ("-t", "--show-table"),
@@ -67,6 +73,7 @@ class Config:
 async def change_heartbeat_id(session: aiohttp.ClientSession):
     while True:
         await asyncio.sleep(30 * 60)
+
         new_heartbeat_id = str(uuid4())
         SUPER_PROPERTIES["client_heartbeat_session"] = new_heartbeat_id
         session.headers.update(
@@ -85,23 +92,33 @@ async def update_headers(session: aiohttp.ClientSession):
     session.headers.update(HEADERS)
 
 
-async def main(config: Config):
-    async with aiohttp.ClientSession(
-        base_url="https://discord.com/api/v10/", raise_for_status=True
-    ) as session:
-        await update_headers(session)
+def wait_for(seconds: float) -> Callable[[], Awaitable[object]]:
+    async def _wait() -> None:
+        await asyncio.sleep(seconds)
+    return _wait
 
-        console = Console()
+
+@dataclass
+class State:
+    me: DotMap
+    quests: list[DotMap]
+    balance: float | int
+
+    config: Config
+    console: Console
+    session: aiohttp.ClientSession
+
+    @staticmethod
+    async def create(session: aiohttp.ClientSession, config: Config, console: Console):
         me = DotMap(await get_json(await session.get("users/@me")))
         balance = await get_orbs_balance(session)
+        quests = await get_quests(session)
+
         me["balance"] = balance
+        return State(me=me, quests=list(quests), balance=balance, config=config, session=session, console=console)
 
-        # Argument parsing
-        verbose = config.verbose
-        save = config.save_data
-        show_table = config.show_table
-        check = config.check
-
+    @staticmethod
+    def early_exit_config(config: Config) -> bool:
         if config.supported:
             if (supported := set(map(lambda item: item[0], Registrar.all()))):
                 print("Supported QuestType:")
@@ -110,212 +127,190 @@ async def main(config: Config):
             else:
                 print("No quests are supported")
 
-            return
+            return True
 
-        if show_table:
-            quests = await get_quests(session)
+        return False
+
+    @staticmethod
+    def early_exit_state(state: "State") -> bool:
+        if state.config.save_data:
+            state.config.save_path.mkdir(exist_ok=True, parents=True)
+            saved_as = save_data(
+                {
+                    "user": state.me,
+                    "quests": sorted(
+                        state.quests,
+                        key=lambda quest: time_parse(quest.config.get("starts_at")),
+                        reverse=True,
+                    ),
+                },
+                state.config.save_path / f"{state.me.id}-{datetime.now().strftime('%d-%m-%Y_%M,%H,%S')}-quest-info.json",
+            )
+            try:
+                print("Saved quest info in:", saved_as.relative_to(Path(".").expanduser().resolve()))
+            except ValueError:
+                print("Saved quest info in:", saved_as)
+
+            return True
+
+        if state.config.show_table:
             table = make_quests_table(
                 sorted(
-                    quests,
+                    state.quests,
                     key=lambda x: (Filters.NotExpired(x), -get_quest_progress(x)[1]),
                 ),
-                title=f"{me.global_name or me.username}'s Quests",
+                title=f"{state.me.global_name or state.me.username}'s Quests",
                 highlight=True,
                 box=ROUNDED,
                 show_lines=True,
             )
 
-            console.print(table)
-            return
+            state.console.print(table)
+            return True
 
-        asyncio.create_task(change_heartbeat_id(session))
+        return False
 
-        with make_progress(console=console) as progress:
-            _tween_queue: asyncio.Queue[object | tuple[TaskID, str, int, int]] = (
-                asyncio.Queue()
-            )
-            _current_values: dict[TaskID, int] = {}
-            _sential = object()
+    async def refresh(self, me: bool, quests: bool) -> None:
+        if me:
+            self.me = DotMap(await get_json(await self.session.get("users/@me")))
+            self.balance = await get_orbs_balance(self.session)
+            self.me["balance"] = self.balance
 
-            async def progress_worker(progress: Progress, speed: float = 2e-1):
-                while (item := await _tween_queue.get()) and item is not _sential:
-                    if not isinstance(item, tuple):
-                        break
+        if quests:
+            self.quests = list(await get_quests(self.session))
 
-                    task_id, name, done, total = item
-                    if task_id not in progress.task_ids:
-                        _tween_queue.task_done()
-                        continue
+    def __enter__(self) -> "State":
+        # preperations
+        return self
 
-                    current = _current_values.get(task_id, 0)
+    def __exit__(self, *_) -> None:
+        # post, nothing for now
+        return
 
-                    # Update static fields immediately
-                    progress.update(task_id, description=name, total=total)
 
-                    # Tween smoothly
-                    while current < done:
-                        step = max(1, (done - current) // 8)  # easing
-                        current += step
-                        if current > done:
-                            current = done
+async def run(state: State):
+    with make_progress(console=state.console) as progress:
+        def log(*msgs: Text | str, important: bool = True):
+            to_console, to_log = [], []
 
-                        _current_values[task_id] = current
-                        progress.update(task_id, completed=current)
+            for msg in msgs:
+                if isinstance(msg, Text):
+                    to_log.append(msg.plain)
+                else:
+                    to_log.append(msg)
+                    msg = Text.from_markup(msg)
 
-                        await asyncio.sleep(speed)
+                msg.truncate(progress.console.width, overflow="ellipsis")
+                to_console.append(msg)
 
-                    _current_values[task_id] = done
-                    _tween_queue.task_done()
+            logger.debug(to_log)
+            if not (state.config.verbose or important):
+                return
 
-                    # Remove taks if not last
-                    if done >= total:
-                        progress.remove_task(task_id)
+            state.console.print(*to_console, sep="\n")
 
-                if item:
-                    _tween_queue.task_done()
+        async def group_quest_exec(
+            func: Callable[[DotMap], Awaitable[object]],
+            post_fn: Callable[[], Awaitable[object]] | None,
+            quests: list[DotMap],
+            *text_parts,
+            delay: int = 0,
+        ) -> int:
+            if not quests: return 0
 
-            def update_progress():
-                progress.refresh()
+            log(make_text(*text_parts))
+            count = 0
+            for quest in quests:
+                _r = await func(quest)
+                if _r is not None:
+                    count += 1
 
-            def log(*msgs: Text | str, important: bool = True):
-                to_console, to_log = [], []
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
-                for msg in msgs:
-                    if isinstance(msg, Text):
-                        to_log.append(msg.plain)
-                    else:
-                        to_log.append(msg)
-                        msg = Text.from_markup(msg)
+            if post_fn: await post_fn()
+            return count
 
-                    msg.truncate(progress.console.width, overflow="ellipsis")
-                    to_console.append(msg)
-
-                logger.debug(to_log)
-                if not (verbose or important):
-                    return
-
-                progress.console.print(*to_console, sep="\n")
-
-            try:
-                # Start the Queue Worker
-                asyncio.create_task(progress_worker(progress, 1e-1))
-
-                save_path = Path("saved").expanduser().absolute().resolve()
-                save_path.mkdir(parents=True, exist_ok=True)
-
+        try:
+            async with ProgressTweener(progress) as tweener:
                 # current logged in user
                 log(make_text(
-                    f"Logged in as: [bold cyan]{me.global_name or me.username}[/]",
-                    verbose and f"<{me.id}@{me.phone or me.email}>",
-                    balance > 0 and f"[orbs: [cyan]{balance}[/]]",
+                    f"Logged in as: [bold cyan]{state.me.global_name or state.me.username}[/]",
+                    state.config.verbose and f"<{state.me.id}@{state.me.phone or state.me.email}>",
+                    state.balance > 0 and f"[orbs: [cyan]{state.balance}[/]]",
                 ))
 
-                async def wrapper_quest_complete(idx, quest):
-                    task_id = progress.add_task(
-                        description="Initilizing...", total=None
-                    )
-                    # Resets the spinner of progress bar
+                def updater(name: str, done: int, total: int, task_id: TaskID):
+                    cap = max((state.console.width or 24) // 3 - 10, 0)
+
+                    if len(name) > cap + 3:
+                        description = name[:cap] + "..."
+                    else:
+                        description = name
+
+                    tweener.push(task_id, description, done, total)
+
+                async def wrapper_quest_complete(quest: DotMap):
+                    task_id = progress.add_task(description="Initilizing...", total=None)
+
+                    # Resets the spinner of global progress bar
                     progress.columns = get_quest_progress_columns()
 
-                    update_progress()
-                    await complete_quest(
-                        quest,
-                        session,
-                        procCallback=lambda name, done, total: updater(
-                            name, done, total, task_id
-                        ),
-                        log=lambda msg: log(
-                            Text(
-                                msg,
-                                style="Quest completed" in msg
-                                and "green bold"
-                                or "white italic",
-                                justify="left",
-                                overflow="ellipsis",
-                                no_wrap=True,
+                    try:
+                        await complete_quest(
+                            quest,
+                            state.session,
+                            procCallback=lambda name, done, total: updater(
+                                name, done, total, task_id
                             ),
-                            important=("Quest completed" in msg)
-                            or ("Unknown Quest" in msg),
-                        ),
-                    )
-
-                    update_progress()
-
-                max_retry = 2
-                counter = 0
-                while counter < max_retry:
-                    # Gather all quests from server
-                    quests = list(await get_quests(session))
-                    enrollabe_quests = list(filter(Filters.Enrollable, quests))
-                    unclaimed_quests = list(filter(Filters.Claimable, quests))
-                    uncompleted_quests = list(filter(Filters.Completeable, quests))
-
-                    if save:
-                        saved_as = save_data(
-                            {
-                                "user": me,
-                                "quests": sorted(
-                                    quests,
-                                    key=lambda quest: time_parse(
-                                        quest.config.get("starts_at")
-                                    ),
-                                    reverse=True,
+                            log=lambda msg: log(
+                                Text(
+                                    msg,
+                                    style="Quest completed" in msg
+                                    and "green bold"
+                                    or "white italic",
+                                    justify="left",
+                                    overflow="ellipsis",
+                                    no_wrap=True,
                                 ),
-                                "enrollabe_quests": enrollabe_quests,
-                                "unclaimed_quests": unclaimed_quests,
-                                "uncompleted_quests": uncompleted_quests,
-                            },
-                            save_path
-                            / f"{me.id}-{datetime.now().strftime('%d-%m-%Y_%M,%H,%S')}-quest-info.json",
+                                important=("Quest completed" in msg)
+                                or ("Unknown Quest" in msg),
+                            ),
                         )
+                    finally:
+                        tweener.finish(task_id)
 
-                        log(make_text(
-                            "Saved quest info in:",
-                            f"\"[bold cyan]./{saved_as.relative_to(Path(".").expanduser().resolve())}[/]\""
-                        ))
-                        return
+                enrolled = False
+                retries, max_retries = 0, 2
+
+                while True:
+                    await state.refresh(False, enrolled)
+                    if enrolled: enrolled = False
+
+                    # split quests by their types
+                    enrollabe_quests = list(filter(Filters.Enrollable, state.quests))
+                    unclaimed_quests = list(filter(Filters.Claimable, state.quests))
+                    uncompleted_quests = list(filter(Filters.Completeable, state.quests))
 
                     if unclaimed_quests:
-                        quest_names = map(
-                            # * [id] QuestName: [Reward1,Reward2,...] (until: <DATE>[@<TIME>])
-                            lambda x: make_text(
+                        # * [id] QuestName: [Reward1,Reward2,...] (until: <DATE>[@<TIME>])
+                        async def _unclaimed_wrapper(quest: DotMap) -> None:
+                            log(make_text(
                                 "[bold yellow]*[/]",
-                                f"[{x.id}]",
-                                f"[bold yellow]{get_quest_name(x)}[/]:",
-                                list(get_quest_rewards(x)),
-                                f"(until: {get_quest_rewards_expires(x, False)})"
-                            ),
-                            unclaimed_quests,
-                        )
-                        log(
-                            make_text(f"[bold yellow]{len(unclaimed_quests)} Unclaimed quests[/]:"),
-                            *quest_names,
-                        )
+                                f"[{quest.id}]",
+                                f"[bold yellow]{get_quest_name(quest)}[/]:",
+                                list(get_quest_rewards(quest)),
+                                f"(until: {get_quest_rewards_expires(quest, False)})"
+                            ))
 
-                    if check:
-                        if enrollabe_quests:
-                            log(make_text(f"[bold green]{len(enrollabe_quests)} Un-enrolled quests..."))
-                        return
+                        await group_quest_exec(
+                            _unclaimed_wrapper, None,
+                            unclaimed_quests, f"[bold yellow]{len(unclaimed_quests)} Unclaimed quests[/]:"
+                        )
 
                     if enrollabe_quests:
-                        log(
-                            make_text(
-                                f"[bold green]{len(enrollabe_quests)} Un-enrolled quests[/]:",
-                            )
-                        )
-                        all_enrolled = False
-                        for quest in filter(lambda quest: Registrar.available(get_quest_type(quest)), enrollabe_quests):
-                            user_status = await enroll_quest(quest, session)
-
-                            if not user_status:
-                                log(
-                                    make_text(
-                                        f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:",
-                                        f"[bold red]{get_quest_name(quest)}",
-                                    )
-                                )
-                                all_enrolled = False
-                            else:
+                        async def _enroll_wrapper(quest: DotMap) -> object:
+                            if await enroll_quest(quest, state.session):
                                 log(
                                     make_text(
                                         f"[bold green]+[/] [{get_quest_type(quest).name}] Enrolled in:",
@@ -323,91 +318,83 @@ async def main(config: Config):
                                         list(get_quest_rewards(quest))
                                     )
                                 )
-                                quest.user_status = user_status
-                                uncompleted_quests.append(quest)
-                                all_enrolled = True
+                                return True
+                            else:
+                                log(
+                                    make_text(
+                                        f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:",
+                                        f"[bold red]{get_quest_name(quest)}",
+                                    )
+                                )
+                                return None
 
-                        if not all_enrolled:
-                            counter += 1
+                        _s = await group_quest_exec(
+                            _enroll_wrapper, wait_for(5),
+                            list(filter(lambda quest: Registrar.available(get_quest_type(quest)), enrollabe_quests)),
+                            f"[bold green]{len(enrollabe_quests)} Un-enrolled quests[/]:",
+                            delay=2,
+                        )
 
-                        # Restart
+                        if _s == 0:
+                            retries += 1
+                            if retries > max_retries:
+                                break
+
+                        enrolled = _s > 0
                         continue
 
-                    # Only process specific reward quests [orbs, decorations](Filters.Worthy)
-                    worthy_uncompleted_quests = list(
-                        filter(Filters.Worthy, uncompleted_quests)
-                    )
-                    less_worthy_uncompleted_quuests = list(
-                        filter(lambda x: not Filters.Worthy(x), uncompleted_quests)
-                    )
+                    if state.config.check:
+                        return
 
-                    # Sort
-                    worthy_uncompleted_quests.sort(key=get_quest_type, reverse=True)
-                    less_worthy_uncompleted_quuests.sort(
-                        key=get_quest_type, reverse=True
-                    )
+                    def worthy(quest: DotMap):
+                        return Filters.Worthy(quest)
 
-                    # Filter out uncompleteable quests
-                    worthy_uncompleted_quests = list(filter(
-                        lambda q: Registrar.available(get_quest_type(q)),
-                        worthy_uncompleted_quests
-                    ))
-                    less_worthy_uncompleted_quuests = list(filter(
-                        lambda q: Registrar.available(get_quest_type(q)),
-                        less_worthy_uncompleted_quuests
-                    ))
+                    def supported(quest: DotMap):
+                        return Registrar.available(get_quest_type(quest))
 
-                    if not (
-                        worthy_uncompleted_quests or less_worthy_uncompleted_quuests
-                    ):
+                    supported_uncompleted_quests = list(filter(supported, uncompleted_quests))
+                    worthy_uncompleted_quests = sorted(filter(worthy, supported_uncompleted_quests), key=get_quest_type, reverse=True)
+                    less_worthy_uncompleted_quests = sorted(filter(lambda q: not worthy(q), supported_uncompleted_quests), key=get_quest_type, reverse=True)
+
+                    if not (worthy_uncompleted_quests or less_worthy_uncompleted_quests):
                         log("You have nothing to do.")
                         log("Bye bye 👋🏻👋🏻")
                         return
 
-                    def updater(name: str, done: int, total: int, task_id: TaskID):
-                        cap: int = (console.width or 24) // 3 - 10
-                        description = name[:cap] + ("..." if len(name) > cap else "")
-                        _tween_queue.put_nowait((task_id, description, done, total))
+                    for _n, _qs in [
+                        ("worthy", worthy_uncompleted_quests),
+                        ("less worthy", less_worthy_uncompleted_quests),
+                    ]:
+                        approx = round(sum(map(get_quest_approx_duration, _qs)) / 60, 2)
 
-                    if len(worthy_uncompleted_quests) > 0:
-                        log(
-                            make_text(
-                                f"Processing",
-                                len(worthy_uncompleted_quests),
-                                "[bold cyan]worthy[/]",
-                                "quests..."
-                            )
+                        await group_quest_exec(wrapper_quest_complete, tweener.join, _qs,
+                            f"Processing {len(_qs)} [bold cyan]{_n}[/] quests",
+                            f"(approx: [bold cyan]{approx}[/] min) ...",
+                            delay=4,
                         )
-                        for idx, quest in enumerate(worthy_uncompleted_quests):
-                            await wrapper_quest_complete(idx, quest)
 
-                        # Wait until all item/progress_updates related to current quests are applied
-                        await _tween_queue.join()
+                    break # everything was fine
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            return
+        except Exception:
+            state.console.print_exception()
 
-                    if len(less_worthy_uncompleted_quuests) > 0:
-                        log(
-                            make_text(
-                                f"Processing",
-                                len(less_worthy_uncompleted_quuests),
-                                "[bold cyan]less worthy[/]",
-                                "quests..."
-                            )
-                        )
-                        for idx, quest in enumerate(less_worthy_uncompleted_quuests):
-                            await wrapper_quest_complete(idx, quest)
 
-                        # Wait until all item/progress_updates related to current quests are applied
-                        await _tween_queue.join()
+async def main(config: Config):
+    if State.early_exit_config(config): return
 
-                    # Stop the queue_worker and be done
-                    await _tween_queue.put(_sential)
-                    # Wait until all item/progress_updates are applied
-                    await _tween_queue.join()
-                    break
-            except (KeyboardInterrupt, asyncio.CancelledError):
-                return
-            except Exception:
-                console.print_exception()
+    async with aiohttp.ClientSession(base_url="https://discord.com/api/v10/", raise_for_status=True) as session:
+        await update_headers(session)
+        heartbeat = asyncio.create_task(change_heartbeat_id(session))
+        # with console, enters buffer mode, hiding prints until with exits
+        console = Console()
+
+        try:
+            with await State.create(session, config, console) as state:
+                if State.early_exit_state(state): return
+                else: await run(state)
+        finally:
+            heartbeat.cancel()
 
 
 if __name__ == "__main__":
@@ -420,13 +407,16 @@ if __name__ == "__main__":
             epilog="default behaviour is to start completing quests given an TOKEN (via env)"
         )
 
-        for field in fields(Config):
-            parser.add_argument(
-                *tuple(field.metadata["alias"]),
-                help=field.metadata["doc"],
-                default=field.default,
-                action=field.type is bool and "store_true" or "store",
-            )
+        for f in fields(Config):
+            kwargs = {"help": f.metadata["doc"], "default": f.default, "dest": f.name}
+
+            if f.type is bool:
+                kwargs["action"] = "store_true"
+            else:
+                kwargs["action"] = "store"
+                kwargs["type"] = f.type  # Path, str, int all work as converters
+
+            parser.add_argument(*f.metadata["alias"], **kwargs)
 
         return parser
 
