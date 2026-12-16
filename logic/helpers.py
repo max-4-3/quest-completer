@@ -85,7 +85,7 @@ async def get_quests(session: ClientSession) -> Iterable[DotMap]:
 
     if blocked := (server_response.quest_enrollment_blocked_until or server_response.quest_access_suspended_until):
         raise RuntimeError(
-            f"You are blocked for completing any quests until: {datetime.fromisoformat(blocked)}"
+            f"You are blocked for completing any quests until: {datetime.fromisoformat(blocked).astimezone()}"
         )
 
     excluded_quests = map(int, map(lambda x: x.id, server_response.excluded_quests))

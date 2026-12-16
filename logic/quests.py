@@ -32,12 +32,32 @@ from logic.helpers import (
 )
 
 
+async def _post_json(session: ClientSession, path: str, json: dict | list | None = None, params: dict[str, str] | None = None):
+    return await get_json(await session.post(path, json=json, params=params))
+
+
+def _log_quest_start(quest: DotMap, log: Logger) -> tuple[str, int, int]:
+    task, done, total = get_quest_progress(quest)
+    enrolled = datetime.fromisoformat(quest.user_status.enrolled_at)
+    rewards = ",".join(get_quest_rewards(quest))
+    percent = done / total * 100 if total else 0
+
+    log(
+        f"[{quest.id}] {task}: {done}/{total} "
+        f"({percent:.1f}%) | Started: {enrolled} | Rewards: {rewards}"
+    )
+    return task, done, total
+
+
+def _sleep_time(done: int, total: int, a: int, b: int) -> float:
+    f = .5 if done > total * .8 else 1
+    return random.uniform(a * f, b * f)
+
+
 async def get_orbs_balance(session: ClientSession):
     balance = None
 
-    async with session.get(
-        "users/@me/virtual-currency/balance", raise_for_status=False
-    ) as resp:
+    async with session.get("users/@me/virtual-currency/balance", raise_for_status=False) as resp:
         if resp.ok and "json" in resp.content_type:
             balance = int((await resp.json()).get("balance", "-1"))
 
@@ -53,47 +73,36 @@ async def complete_achievement_quest(
 ):
     quest_id, activity_id = quest.config.id, quest.config.application.id
 
-    task_name, done, needed = get_quest_progress(quest)
-    enrolled_at = quest.user_status.enrolled_at
+    _, done, needed = _log_quest_start(quest, log)
     completed = done < needed
 
-    perc = (done / needed) if needed else 0.0
-    log(
-        f"[{quest_id}] "
-        f"{task_name}: {done}/{needed} ({completed = })"
-        f"({perc * 100:.1f}%) | "
-        f"Started: {datetime.fromisoformat(enrolled_at)} | "
-        f"Rewards: {','.join(get_quest_rewards(quest))}"
-    )
-
-    resp = await get_json(await session.post(f"applications/{activity_id}/proxy-tickets", json={}))
+    resp = await _post_json(session, f"applications/{activity_id}/proxy-tickets", json={})
     log(f"[{quest_id}] proxy-tickets resp for '{activity_id}': {resp}")
     _ticket = resp.get("ticket", None)
     if _ticket is None:
         raise ValueError(f"proxy-tickets request doesn't have ticket: {resp}")
-    log(f"[{quest_id}] proxy tickets for '{activity_id}': {_ticket}")
 
-    resp = await get_json(
-        await session.post(
-            f"oauth2/authorize",
-            json={
-                "authorize": True,
-                "integration_type": 1,
-            },
-            params={
-                "client_id": activity_id,
-                "response_type": "code",
-                "scope": "identify",
-                "state": "",
-            },
-        )
+    log(f"[{quest_id}] proxy tickets for '{activity_id}': {_ticket}")
+    resp = await _post_json(
+        session,
+        f"oauth2/authorize",
+        json={
+            "authorize": True,
+            "integration_type": 1,
+        },
+        params={
+            "client_id": activity_id,
+            "response_type": "code",
+            "scope": "identify",
+            "state": "",
+        },
     )
     log(f"[{quest_id}] oauth2 code resp for '{activity_id}': {resp}")
     _code: str | None = (URL(_loc).query.get("code", None)) if (_loc := resp.get("location", None)) else None
     if _code is None:
         raise ValueError(f"oauth2 code request doesn't have a valid location (with code param): {resp}")
-    log(f"[{quest_id}] oauth2 code for '{activity_id}': {_code}")
 
+    log(f"[{quest_id}] oauth2 code for '{activity_id}': {_code}")
     ticket, env_id, code = str(_ticket), str(uuid4()), str(_code)
     log(
         f"[{quest_id}] "
@@ -117,16 +126,15 @@ async def complete_achievement_quest(
         # })
         # auth_token = resp.cookies.get("discord_proxy_token")
 
-        resp = await get_json(
-            await proxy.post(
-                f"acf/authorize",
-                json={"activityId": activity_id, "code": code},
-            )
+        resp = await _post_json(
+            proxy, "acf/authorize",
+            json={"activityId": activity_id, "code": code},
         )
         log(f"[{quest_id}] auth token resp for '{activity_id}': {resp}")
         _auth_token: str | None = resp.get("token", None)
         if _auth_token is None:
             raise ValueError(f"auth token request doesn't have a valid token: {resp}")
+
         log(f"[{quest_id}] auth token for '{activity_id}': {_auth_token}")
         proxy.headers.add("X-Auth-Token", _auth_token)
 
@@ -137,46 +145,40 @@ async def complete_achievement_quest(
                 json={"environmentId": env_id, "joinedLocation": True},
             )
 
-            resp = await get_json(
-                await proxy.post(
-                    f"acf/quest/progress",
-                    json={"progress": done},
-                )
+            resp = await _post_json(
+                proxy,
+                "acf/quest/progress",
+                json={"progress": done},
             )
             log(f"[{quest_id}] progress({done}/{needed}) resp for '{activity_id}': {resp}")
             _status: str | None = resp.get("status", None)
             if _status is None:
                 raise ValueError(f"progress({done}/{needed}) request doesn't have a valid status: {resp}")
-            log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
 
+            log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
             if _status != "ok":
                 log(f"[{quest_id}] Not ok progress status for '{activity_id}' at {done}")
                 continue
 
-            done += 1
             procCallback(done, needed)
+
+            done += 1
             completed = done >= needed
-
-            if done > needed * 0.8:  # Last 20%
-                interval = random.uniform(2, 3)
-            else:
-                interval = random.uniform(4, 6)
-
-            await asyncio.sleep(interval)
+            if completed: break
+            await asyncio.sleep(_sleep_time(done, needed, 4, 7))
 
         if done < needed:
-            resp = await get_json(
-                await proxy.post(
-                    f"acf/quest/progress",
-                    json={"progress": needed},
-                )
+            resp = await _post_json(
+                proxy,
+                f"acf/quest/progress",
+                json={"progress": needed},
             )
             log(f"[{quest_id}] progress({done}/{needed}) resp for '{activity_id}': {resp}")
             _status: str | None = resp.get("status", None)
             if _status is None:
                 raise ValueError(f"progress({done}/{needed}) request doesn't have a valid status: {resp}")
-            log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
 
+            log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
             if _status != "ok":
                 log(f"[{quest_id}] Not ok progress status for '{activity_id}' at {done}")
             else:
@@ -185,6 +187,7 @@ async def complete_achievement_quest(
     log(f"[{quest.id}] Quest completed but it might take some time to show up as completed!")
     procCallback(needed, needed)
 
+    return completed
 
 @Registrar.register(QuestType.Watch)
 async def complete_video_quest(
@@ -194,21 +197,12 @@ async def complete_video_quest(
     log: Logger,
 ):
     user_status = quest.user_status
-    task_name, seconds_done, seconds_needed = get_quest_progress(quest)
-
     max_future, speed, interval = 1e1, 7, 1
+
+    _, seconds_done, seconds_needed = _log_quest_start(quest, log)
+    completed = seconds_done >= seconds_needed
+
     enrolled_at = user_status.enrolled_at
-    completed = False
-
-    perc = (seconds_done / seconds_needed) if seconds_needed else 0.0
-    log(
-        f"[{quest.id}] "
-        f"{task_name}: {seconds_done}/{seconds_needed}s "
-        f"({perc * 100:.1f}%) | "
-        f"Started: {datetime.fromisoformat(enrolled_at)} | "
-        f"Rewards: {','.join(get_quest_rewards(quest))}"
-    )
-
     while not completed:
         if not time_in_past(enrolled_at):
             continue
@@ -219,13 +213,12 @@ async def complete_video_quest(
 
         if diffrence >= speed:
             server_response = DotMap(
-                await get_json(
-                    await session.post(
-                        f"quests/{quest.id}/video-progress",
-                        json={
-                            "timestamp": min(seconds_needed, next_ + random.random())
-                        },
-                    )
+                await _post_json(
+                    session,
+                    f"quests/{quest.id}/video-progress",
+                    json={
+                        "timestamp": min(seconds_needed, next_ + random.random())
+                    },
                 )
             )
             completed = server_response.completed_at is not None
@@ -255,13 +248,15 @@ async def complete_video_quest(
 
     if not completed:
         await session.post(
-            f"quests/{quest.id}/video-progress", json={"timestamp": seconds_needed}
+            f"quests/{quest.id}/video-progress",
+            json={"timestamp": seconds_needed}
         )
+        completed = True
 
     log(f"[{quest.id}] Quest completed at {time_curr().isoformat()}!")
     procCallback(seconds_needed, seconds_needed)
 
-    return True
+    return completed
 
 
 @Registrar.register(QuestType.Play)
@@ -271,24 +266,11 @@ async def complete_play_quest(
     procCallback: ProgressCallback,
     log: Logger,
 ) -> bool:
-    user_status = quest.user_status
-    task_name, seconds_done, seconds_needed = get_quest_progress(quest)
-
-    interval = random.uniform(55, 70)
-    enrolled_at = user_status.enrolled_at
-    completed = False
+    _, seconds_done, seconds_needed = _log_quest_start(quest, log)
+    completed = seconds_done >= seconds_needed
 
     application_id = quest.id  # 🙂
     request_body = {"application_id": application_id, "terminal": False}
-
-    perc = (seconds_done / seconds_needed) if seconds_needed else 0.0
-    log(
-        f"[{quest.id}] "
-        f"{task_name}: {seconds_done}/{seconds_needed}s "
-        f"({perc * 100:.1f}%) | "
-        f"Started: {datetime.fromisoformat(enrolled_at)} | "
-        f"Rewards: {','.join(get_quest_rewards(quest))}"
-    )
 
     def get_seconds_response(data: DotMap) -> int:
         return (
@@ -298,13 +280,7 @@ async def complete_play_quest(
         )
 
     while not completed:
-        server_response = DotMap(
-            await get_json(
-                await session.post(
-                    f"quests/{application_id}/heartbeat", json=request_body
-                )
-            )
-        )
+        server_response = DotMap(await _post_json(session, f"quests/{application_id}/heartbeat", json=request_body))
         log(f"[{quest.id}] Heartbeat sent and got reply: {json.dumps(server_response)}")
 
         seconds_done = get_seconds_response(server_response)
@@ -314,12 +290,8 @@ async def complete_play_quest(
         if seconds_done >= seconds_needed:
             break
 
+        interval = _sleep_time(seconds_done, seconds_needed, 55, 70)
         log(f"[{quest.id}] Sleeping for {interval:.0f}s...")
-
-        if seconds_done > seconds_needed * 0.8:  # Last 20%
-            interval = random.uniform(30, 45)
-        else:
-            interval = random.uniform(55, 70)
 
         log_interval = 10
         start = asyncio.get_running_loop().time()
@@ -335,11 +307,12 @@ async def complete_play_quest(
 
     if not completed:
         await session.post(f"quests/{application_id}/heartbeat", json=request_body)
+        completed = True
 
     log(f"[{quest.id}] Quest completed at {time_curr().isoformat()}!")
     procCallback(seconds_needed, seconds_needed)
 
-    return True
+    return completed
 
 
 async def complete_quest(
@@ -351,18 +324,17 @@ async def complete_quest(
     quest_type = get_quest_type(quest)
     quest_name = get_quest_name(quest, quest_type).title()
 
+    reason: str | None = None
+
     if not Registrar.available(quest_type):
-        log(f"Unsupported Quest '{quest.id}' of type '{quest_type.name}'")
-        procCallback(quest_name, 0, 0)
-        return False
+        reason = f"Unsupported Quest '{quest.id}' of type '{quest_type.name}'"
+    elif not Filters.Completeable(quest):
+        reason = f"Uncompleteable Quest '{quest.id}' of type '{quest_type}'"
+    elif quest_type == QuestType.Unknown:
+        reason = f"Unknown Quest '{quest.id}' of type '{quest_type.name}'"
 
-    if not Filters.Completeable(quest):
-        log(f"Uncompleteable Quest '{quest.id}' of type '{quest_type}'")
-        procCallback(quest_name, 0, 0)
-        return False
-
-    if quest_type == QuestType.Unknown:
-        log(f"Unknown Quest '{quest.id}' of type '{quest_type.name}'")
+    if reason:
+        log(f"[{quest.id}] {reason}: {quest_type.name}")
         procCallback(quest_name, 0, 0)
         return False
 
