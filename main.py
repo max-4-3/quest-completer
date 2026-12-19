@@ -1,4 +1,5 @@
 import re
+import shlex
 import asyncio
 from uuid import uuid4
 from pathlib import Path
@@ -68,6 +69,14 @@ class Config:
         "alias": ("--supported",),
         "doc": "shows supported quest type"
     })
+    worthy: bool = field(default=True, metadata={
+        "alias": ("--worthy",),
+        "doc": "only focous on worthy quests, ignore not worthy quests"
+    })
+    post_quest_completion: str = field(default="", metadata={
+        "alias": ("--post_quest", "--pqe"),
+        "doc": "command to run after each completed quest; stdin contains JSON { user, quest }"
+    })
 
 
 async def change_heartbeat_id(session: aiohttp.ClientSession):
@@ -92,6 +101,36 @@ async def update_headers(session: aiohttp.ClientSession):
     session.headers.update(HEADERS)
 
 
+async def run_post_quest(command: str, data: dict | list, log, timeout: int = 60) -> None:
+    if not command or not data: return
+
+    payload = dump_json(data)
+    proc: asyncio.subprocess.Process | None = None
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *shlex.split(command),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(payload), timeout=timeout)
+    except asyncio.TimeoutError:
+        if proc is not None:
+            proc.kill()
+            await proc.wait()
+
+        log("[bold red]post-quest script timed out[/]")
+        return
+    except (OSError, ValueError) as e:  # not found, not executable, bad quoting
+        log(f"[bold red]post-quest script failed to start:[/] {e}")
+        return
+
+    if proc.returncode != 0:
+        output = (out or b"").decode(errors="replace").strip()
+        log(f"[bold red]post-quest script exited {proc.returncode}[/] {output}")
+
+
 def wait_for(seconds: float) -> Callable[[], Awaitable[object]]:
     async def _wait() -> None:
         await asyncio.sleep(seconds)
@@ -108,28 +147,34 @@ class State:
     console: Console
     session: aiohttp.ClientSession
 
+    enroll_blocked: str | None = None
+    access_blocked: str | None = None
+
     @staticmethod
     async def create(session: aiohttp.ClientSession, config: Config, console: Console):
         me = DotMap(await get_json(await session.get("users/@me")))
         balance = await get_orbs_balance(session)
-        quests = await get_quests(session)
+        _, enroll_blocked, access_blocked = await get_quests(session)
 
         me["balance"] = balance
-        return State(me=me, quests=list(quests), balance=balance, config=config, session=session, console=console)
+
+        return State(me=me, quests=list(_), balance=balance, config=config, session=session, console=console, enroll_blocked=enroll_blocked, access_blocked=access_blocked)
 
     @staticmethod
     def early_exit_config(config: Config) -> bool:
-        if config.supported:
-            if (supported := set(map(lambda item: item[0], Registrar.all()))):
-                print("Supported QuestType:")
-                for sup in supported:
-                    print("   ", sup)
-            else:
-                print("No quests are supported")
+        if not config.supported:
+            return False
 
+        supported = set(map(lambda item: item[0], Registrar.all()))
+        if not supported:
+            print("No quests are supported!")
             return True
 
-        return False
+        print("Supported QuestType:")
+        for sup in supported:
+            print("   ", sup)
+
+        return True
 
     @staticmethod
     def early_exit_state(state: "State") -> bool:
@@ -177,7 +222,9 @@ class State:
             self.me["balance"] = self.balance
 
         if quests:
-            self.quests = list(await get_quests(self.session))
+            _, eb, ab = await get_quests(self.session)
+            self.quests = list(_)
+            self.enroll_blocked, self.access_blocked = eb, ab
 
     def __enter__(self) -> "State":
         # preperations
@@ -187,49 +234,65 @@ class State:
         # post, nothing for now
         return
 
-
 async def run(state: State):
+    def log(*msgs: Text | str, important: bool = True):
+        to_console, to_log = [], []
+
+        for msg in msgs:
+            if isinstance(msg, Text):
+                to_log.append(msg.plain)
+            else:
+                to_log.append(msg)
+                msg = Text.from_markup(msg)
+
+            msg.truncate(progress.console.width, overflow="ellipsis")
+            to_console.append(msg)
+
+        logger.debug(to_log)
+        if not (state.config.verbose or important):
+            return
+
+        state.console.print(*to_console, sep="\n")
+
+    async def quest_complete_error(quest: DotMap, err: Exception) -> bool:
+        if isinstance(err, aiohttp.ClientResponseError):
+            log(f"Error on quest '{get_quest_name(quest)}': {err}")
+            return True
+
+        return False
+
+    async def group_quest_exec(
+        func: Callable[[DotMap], Awaitable[object]],
+        quests: list[DotMap],
+        *text_parts,
+        delay: int = 0,
+        on_done: Callable[[], Awaitable[object]] | None = None,
+        should_raise: Callable[[DotMap, Exception], Awaitable[bool]] | None = None,
+    ) -> int:
+        if not (quests and func): return 0
+
+        log(make_text(*text_parts))
+        count = 0
+        for quest in quests:
+            try:
+                if await func(quest) is not None: count += 1
+                if delay > 0: await asyncio.sleep(delay)
+            except Exception as e:
+                if not (should_raise and await should_raise(quest, e)): raise e
+
+        if on_done: await on_done()
+        return count
+
     with make_progress(console=state.console) as progress:
-        def log(*msgs: Text | str, important: bool = True):
-            to_console, to_log = [], []
+        _background: set[asyncio.Task] = set()
+        def fire_and_forget(coro) -> None:
+            task = asyncio.create_task(coro)
+            _background.add(task)
+            task.add_done_callback(_background.discard)
 
-            for msg in msgs:
-                if isinstance(msg, Text):
-                    to_log.append(msg.plain)
-                else:
-                    to_log.append(msg)
-                    msg = Text.from_markup(msg)
-
-                msg.truncate(progress.console.width, overflow="ellipsis")
-                to_console.append(msg)
-
-            logger.debug(to_log)
-            if not (state.config.verbose or important):
-                return
-
-            state.console.print(*to_console, sep="\n")
-
-        async def group_quest_exec(
-            func: Callable[[DotMap], Awaitable[object]],
-            post_fn: Callable[[], Awaitable[object]] | None,
-            quests: list[DotMap],
-            *text_parts,
-            delay: int = 0,
-        ) -> int:
-            if not quests: return 0
-
-            log(make_text(*text_parts))
-            count = 0
-            for quest in quests:
-                _r = await func(quest)
-                if _r is not None:
-                    count += 1
-
-                if delay > 0:
-                    await asyncio.sleep(delay)
-
-            if post_fn: await post_fn()
-            return count
+        async def drain_background(timeout: float = 70) -> None:
+            if _background:
+                await asyncio.wait(_background, timeout=timeout)
 
         try:
             async with ProgressTweener(progress) as tweener:
@@ -257,7 +320,7 @@ async def run(state: State):
                     progress.columns = get_quest_progress_columns()
 
                     try:
-                        await complete_quest(
+                        completed = await complete_quest(
                             quest,
                             state.session,
                             procCallback=lambda name, done, total: updater(
@@ -277,6 +340,13 @@ async def run(state: State):
                                 or ("Unknown Quest" in msg),
                             ),
                         )
+
+                        if completed and state.config.post_quest_completion:
+                            data = {
+                                "user": state.me,
+                                "quest": quest,
+                            }
+                            fire_and_forget(run_post_quest(state.config.post_quest_completion, data, log))
                     finally:
                         tweener.finish(task_id)
 
@@ -304,44 +374,47 @@ async def run(state: State):
                             ))
 
                         await group_quest_exec(
-                            _unclaimed_wrapper, None,
-                            unclaimed_quests, f"[bold yellow]{len(unclaimed_quests)} Unclaimed quests[/]:"
+                            _unclaimed_wrapper, unclaimed_quests,
+                            f"[bold yellow]{len(unclaimed_quests)} Unclaimed quests[/]:"
                         )
 
                     if enrollabe_quests:
-                        async def _enroll_wrapper(quest: DotMap) -> object:
-                            if await enroll_quest(quest, state.session):
-                                log(
-                                    make_text(
-                                        f"[bold green]+[/] [{get_quest_type(quest).name}] Enrolled in:",
-                                        f"[bold green]{get_quest_name(quest)}[/]",
-                                        list(get_quest_rewards(quest))
+                        if state.enroll_blocked:
+                            log(f"blocked for enrollement until: {datetime.fromisoformat(state.enroll_blocked)}")
+                        else:
+                            async def _enroll_wrapper(quest: DotMap) -> object:
+                                if await enroll_quest(quest, state.session):
+                                    log(
+                                        make_text(
+                                            f"[bold green]+[/] [{get_quest_type(quest).name}] Enrolled in:",
+                                            f"[bold green]{get_quest_name(quest)}[/]",
+                                            list(get_quest_rewards(quest))
+                                        )
                                     )
-                                )
-                                return True
-                            else:
-                                log(
-                                    make_text(
-                                        f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:",
-                                        f"[bold red]{get_quest_name(quest)}",
+                                    return True
+                                else:
+                                    log(
+                                        make_text(
+                                            f"[bold red]-[/] [{get_quest_type(quest).name}] Unable to enroll in:",
+                                            f"[bold red]{get_quest_name(quest)}",
+                                        )
                                     )
-                                )
-                                return None
+                                    return None
 
-                        _s = await group_quest_exec(
-                            _enroll_wrapper, wait_for(5),
-                            list(filter(lambda quest: Registrar.available(get_quest_type(quest)), enrollabe_quests)),
-                            f"[bold green]{len(enrollabe_quests)} Un-enrolled quests[/]:",
-                            delay=2,
-                        )
+                            _s = await group_quest_exec(
+                                _enroll_wrapper,
+                                list(filter(lambda quest: Registrar.available(get_quest_type(quest)), enrollabe_quests)),
+                                f"[bold green]{len(enrollabe_quests)} Un-enrolled quests[/]:",
+                                delay=2, on_done=wait_for(5)
+                            )
 
-                        if _s == 0:
-                            retries += 1
-                            if retries > max_retries:
-                                break
+                            if _s == 0:
+                                retries += 1
+                                if retries > max_retries:
+                                    break
 
-                        enrolled = _s > 0
-                        continue
+                            enrolled = _s > 0
+                            continue
 
                     if state.config.check:
                         return
@@ -354,7 +427,10 @@ async def run(state: State):
 
                     supported_uncompleted_quests = list(filter(supported, uncompleted_quests))
                     worthy_uncompleted_quests = sorted(filter(worthy, supported_uncompleted_quests), key=get_quest_type, reverse=True)
-                    less_worthy_uncompleted_quests = sorted(filter(lambda q: not worthy(q), supported_uncompleted_quests), key=get_quest_type, reverse=True)
+
+                    less_worthy_uncompleted_quests = []
+                    if not state.config.worthy:
+                        less_worthy_uncompleted_quests = sorted(filter(lambda q: not worthy(q), supported_uncompleted_quests), key=get_quest_type, reverse=True)
 
                     if not (worthy_uncompleted_quests or less_worthy_uncompleted_quests):
                         log("You have nothing to do.")
@@ -367,10 +443,10 @@ async def run(state: State):
                     ]:
                         approx = round(sum(map(get_quest_approx_duration, _qs)) / 60, 2)
 
-                        await group_quest_exec(wrapper_quest_complete, tweener.join, _qs,
+                        await group_quest_exec(wrapper_quest_complete, _qs,
                             f"Processing {len(_qs)} [bold cyan]{_n}[/] quests",
                             f"(approx: [bold cyan]{approx}[/] min) ...",
-                            delay=4,
+                            delay=4, on_done=tweener.join, should_raise=quest_complete_error
                         )
 
                     break # everything was fine
@@ -378,6 +454,8 @@ async def run(state: State):
             return
         except Exception:
             state.console.print_exception()
+        finally:
+            await drain_background()
 
 
 async def main(config: Config):
@@ -391,8 +469,12 @@ async def main(config: Config):
 
         try:
             with await State.create(session, config, console) as state:
-                if State.early_exit_state(state): return
-                else: await run(state)
+                if state.access_blocked is not None:
+                    raise RuntimeError(
+                        f"You are blocked for completing any quests until: {datetime.fromisoformat(state.access_blocked).astimezone()}"
+                    )
+
+                return None if State.early_exit_state(state) else await run(state)
         finally:
             heartbeat.cancel()
 

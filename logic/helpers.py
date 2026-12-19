@@ -78,18 +78,15 @@ async def get_json(response: ClientResponse):
     return await response.json()
 
 
-async def get_quests(session: ClientSession) -> Iterable[DotMap]:
+async def get_quests(session: ClientSession) -> tuple[Iterable[DotMap], str | None, str | None]:
     server_response = DotMap(
         await get_json(await session.get("quests/@me", raise_for_status=True))
     )
 
-    if blocked := (server_response.quest_enrollment_blocked_until or server_response.quest_access_suspended_until):
-        raise RuntimeError(
-            f"You are blocked for completing any quests until: {datetime.fromisoformat(blocked).astimezone()}"
-        )
-
+    ablocked, eblocked = server_response.quest_access_suspended_until, server_response.quest_enrollment_blocked_until
     excluded_quests = map(int, map(lambda x: x.id, server_response.excluded_quests))
-    return filter(lambda x: x.id not in excluded_quests, server_response.quests)
+
+    return (filter(lambda x: x.id not in excluded_quests, server_response.quests), eblocked, ablocked)
 
 
 async def enroll_quest(quest: DotMap, session: ClientSession) -> Optional[DotMap]:
