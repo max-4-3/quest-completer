@@ -37,6 +37,7 @@ async def _post_json(session: ClientSession, path: str, json: dict | list | None
 
 
 def _log_quest_start(quest: DotMap, log: Logger) -> tuple[str, int, int]:
+    """name, done, total"""
     task, done, total = get_quest_progress(quest)
     enrolled = datetime.fromisoformat(quest.user_status.enrolled_at)
     rewards = ",".join(get_quest_rewards(quest))
@@ -55,13 +56,11 @@ def _sleep_time(done: int, total: int, a: int, b: int) -> float:
 
 
 async def get_orbs_balance(session: ClientSession):
-    balance = None
-
+    balance = -1
     async with session.get("users/@me/virtual-currency/balance", raise_for_status=False) as resp:
-        if resp.ok and "json" in resp.content_type:
-            balance = int((await resp.json()).get("balance", "-1"))
+        balance = int((await get_json(resp)).get("balance", "-1"))
 
-    return balance or -1
+    return balance
 
 
 @Registrar.register(QuestType.Achievement)
@@ -74,7 +73,7 @@ async def complete_achievement_quest(
     quest_id, activity_id = quest.config.id, quest.config.application.id
 
     _, done, needed = _log_quest_start(quest, log)
-    completed = done < needed
+    completed = done >= needed
 
     resp = await _post_json(session, f"applications/{activity_id}/proxy-tickets", json={})
     log(f"[{quest_id}] proxy-tickets resp for '{activity_id}': {resp}")
@@ -114,18 +113,10 @@ async def complete_achievement_quest(
         headers={
             "X-Discord-Activity-Id": activity_id,
             "X-Discord-Hostname": f"{activity_id}.discordsays.com",
-            "X-Discord-Quest-Id": quest_id,
-            "X-Universe-Id": env_id
+            "X-Universe-Id": env_id,
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) discord/0.0.78 Chrome/118.0.5993.159 Electron/26.2.1 Safari/537.36",
         },
     ) as proxy:
-
-        # resp = await proxy.get("/", params={
-        #     "instance_id": "example-cl-instance",
-        #     "discord_proxy_ticket": ticket,
-        #     "frame_id": str(uuid4())
-        # })
-        # auth_token = resp.cookies.get("discord_proxy_token")
-
         resp = await _post_json(
             proxy, "acf/authorize",
             json={"activityId": activity_id, "code": code},
@@ -136,58 +127,49 @@ async def complete_achievement_quest(
             raise ValueError(f"auth token request doesn't have a valid token: {resp}")
 
         log(f"[{quest_id}] auth token for '{activity_id}': {_auth_token}")
+        proxy.cookie_jar.update_cookies({"discord_proxy_token": _auth_token})
         proxy.headers.add("X-Auth-Token", _auth_token)
 
-        while not completed:
-            await proxy.post(
-                "api/presence/heartbeat",
-                raise_for_status=True,
-                json={"environmentId": env_id, "joinedLocation": True},
-            )
+        async def _post_progress(progress: int = 1):
+            progress = progress or 1
+            _b = {
+                "progress": progress,
+                "quest_id": quest_id
+            }
 
-            resp = await _post_json(
-                proxy,
-                "acf/quest/progress",
-                json={"progress": done},
-            )
-            log(f"[{quest_id}] progress({done}/{needed}) resp for '{activity_id}': {resp}")
+            resp = await _post_json(proxy, "acf/quest/progress", json=_b)
+
+            log(f"[{quest_id}] progress({progress}/{needed}) resp for '{activity_id}': {resp}")
             _status: str | None = resp.get("status", None)
             if _status is None:
                 raise ValueError(f"progress({done}/{needed}) request doesn't have a valid status: {resp}")
 
             log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
             if _status != "ok":
-                log(f"[{quest_id}] Not ok progress status for '{activity_id}' at {done}")
-                continue
+                _message = resp.get("message", "Unexpected Error")
+                raise ValueError(
+                    f"[{quest_id}] Not ok progress status({progress}) for '{activity_id}': {_message}"
+                )
 
-            procCallback(done, needed)
+            procCallback(progress, needed)
 
+        while not completed:
+            # await proxy.post("api/presence/heartbeat", raise_for_status=True, json={"environmentId": env_id, "joinedLocation": True})
+            await _post_progress(done)
             done += 1
             completed = done >= needed
             if completed: break
             await asyncio.sleep(_sleep_time(done, needed, 4, 7))
 
         if done < needed:
-            resp = await _post_json(
-                proxy,
-                f"acf/quest/progress",
-                json={"progress": needed},
-            )
-            log(f"[{quest_id}] progress({done}/{needed}) resp for '{activity_id}': {resp}")
-            _status: str | None = resp.get("status", None)
-            if _status is None:
-                raise ValueError(f"progress({done}/{needed}) request doesn't have a valid status: {resp}")
+            await _post_progress(needed)
+            completed = True
 
-            log(f"[{quest_id}] progress status for '{activity_id}': {_status}")
-            if _status != "ok":
-                log(f"[{quest_id}] Not ok progress status for '{activity_id}' at {done}")
-            else:
-                completed = True
-
-    log(f"[{quest.id}] Quest completed but it might take some time to show up as completed!")
+    log(f"[{quest.id}] Quest completed at {time_curr().isoformat()}!")
     procCallback(needed, needed)
 
     return completed
+
 
 @Registrar.register(QuestType.Watch)
 async def complete_video_quest(
@@ -270,7 +252,7 @@ async def complete_play_quest(
     completed = seconds_done >= seconds_needed
 
     application_id = quest.id  # 🙂
-    request_body = {"application_id": application_id, "terminal": False}
+    request_body = { "application_id": application_id, "terminal": False }
 
     def get_seconds_response(data: DotMap) -> int:
         return (
