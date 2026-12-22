@@ -17,5 +17,6 @@ temp*.*
 # stuff
 *.env*
 .env*
+!.env.example
 
 scripts/**
