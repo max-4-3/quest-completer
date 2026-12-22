@@ -1,4 +1,4 @@
-name: Check requirements.txt
+name: Check requirements_txt
 
 on:
   pull_request:
