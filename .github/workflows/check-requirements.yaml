@@ -7,25 +7,28 @@ on:
       - uv.lock
       - requirements.txt
       - .github/workflows/check-requirements.yaml
+
   push:
-    branches: [main]
+    branches:
+      - main
     paths:
       - pyproject.toml
       - uv.lock
       - requirements.txt
 
 jobs:
-  check-requirements_txt:
+  check-requirements:
+    name: Verify requirements.txt
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checking out...
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Setting up `uv`...
+      - name: Set up uv
         uses: astral-sh/setup-uv@v4
 
-      - name: Checking if `requirements.txt` equals `pyproject.toml`...
+      - name: Compile and verify requirements.txt
         run: |
           uv pip compile pyproject.toml --no-deps --no-header -o /tmp/requirements.txt
           diff -u requirements.txt /tmp/requirements.txt
