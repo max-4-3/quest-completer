@@ -1,85 +1,64 @@
 # Quest Completer
 
-This is a quest completer for discord written in python.
+Automates completion of [Discord Quests](https://discord.com/ads/quests) outside the browser.
+A Python rewrite of [aamiaa's script](https://gist.github.com/aamiaa/204cd9d42013ded9faf646fae7f89fbb) paired with TUI.
 
----
+## Features
 
-## Dependencies
+- Includes a TUI for monitoring active quests.
+- Quest completion workflow runs in a standalone Python environment.
+- Both `.env` and shell environment variable configurations are supported.
 
-- `aiohttp`  : for async network related logic (session, cookies)
-- `rich`     : for terminal effects (🌚)
-- `pydotmap` : for traversing api response (no `dict.get()` hell)
+## Quick Start
 
----
+### Environment Setup
 
-## Documentation
+Configure the required environment variables using **one** of the following methods:
 
-Most (nearly all) of resources are taken from:
-[Discord Userdoccers](https://docs.discord.food/resources/quests)
+**`.env` file (recommended)**
 
----
+- copy `./.env.example` -> `./.env`
+  ```bash
+  cp -v .env.example .env
+  ```
+- fill `./.env` with token
+  ```bash
+  vim .env
+  ```
 
-## Setup
 
-Create a `.env` at project root (or where `main.py` is located) file with following format:
+**Shell environment variables**
 
-```ini
-TOKEN=YOUR_TOKEN
-```
+- export variable directly in your shell:
+  ```bash
+  export TOKEN="your_token_here"
+  ```
+- make sure to remove the variable after running the application:
+  ```bash
+  unset TOKEN
+  ```
 
-or run the script with `TOKEN="YOUR_TOKEN"` at the begining
+### Run
 
----
-
-## Usage
-
-### Using **[uv](https://docs.astral.sh/uv/)** (recommended)
-
-Run directly with:
-
+- using `uv`:
 ```bash
 uv run main.py
 ```
 
----
-
-### Default (without uv)
-
-#### Create a virtual environment
-
+- using `pip` and a virtual environment:
 ```bash
 python -m venv .venv
-```
-
-#### Activate the virtual environment
-
-- **Windows**
-  - **cmd**
-
-    ```bat
-    .venv\Scripts\activate
-    ```
-
-  - **PowerShell**
-
-    ```ps
-    .venv\Scripts\Activate.ps1
-    ```
-
-- **Linux / macOS**
-
-  ```bash
-  source .venv/bin/activate
-  ```
-
-#### Install **[Dependencies](#dependencies)**
-
-```bash
-pip install aiohttp rich pydotmap
-```
-
-#### Run
-
-```bash
+source .venv/bin/activate
+pip install -r requirements.txt
 python main.py
 ```
+
+## Notes and Disclaimer
+
+- Never commit `.env` or expose your account token in logs, screenshots, or issues.
+- Automating account actions may conflict with Discord's ToS. Use at your own risk.
+
+## References
+
+- API Documentation: [Discord Userdoccers](https://docs.discord.food/resources/quests)
+- Original JavaScript Implementation: [aamiaa/CompleteDiscordQuest.md](https://gist.github.com/aamiaa/204cd9d42013ded9faf646fae7f89fbb)
