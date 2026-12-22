@@ -1,4 +1,4 @@
-name: Check requirements_txt
+name: Check requirements.txt
 
 on:
   pull_request:
@@ -15,7 +15,7 @@ on:
       - requirements.txt
 
 jobs:
-  check-requirements.txt:
+  check-requirements_txt:
     runs-on: ubuntu-latest
 
     steps:
