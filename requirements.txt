@@ -1,6 +1,6 @@
-aiohttp==3.13.2
+aiohttp==3.14.5
     # via questcompleter (pyproject.toml)
 pydotmap==0.1.3
     # via questcompleter (pyproject.toml)
-rich==14.2.0
+rich==15.0.0
     # via questcompleter (pyproject.toml)
